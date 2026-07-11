@@ -1,0 +1,422 @@
+"""Tpose_change.ui — 属性、偏好设置、操作符与 N 面板。"""
+
+import bpy
+from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty,
+                       StringProperty)
+from bpy.types import AddonPreferences, Operator, Panel
+
+from . import bake, engine_geo, engine_mia, fixes, qc
+from .core import _log, _log_step, get_rig, work_meshes
+from .pose import pose_to_a, pose_to_t
+
+
+def _addon_prefs(context):
+    return context.preferences.addons[__package__].preferences
+
+
+class TposePreferences(AddonPreferences):
+    bl_idname = __package__
+
+    mia_python: StringProperty(
+        name="MIA Python", subtype='FILE_PATH', default="",
+        description="Make-It-Animatable 推理环境的 python.exe"
+                    "（安装见 mia_runner/INSTALL.md）")
+    mia_root: StringProperty(
+        name="MIA 仓库根目录", subtype='DIR_PATH', default="",
+        description="Make-It-Animatable 仓库路径（含 app.py 与 output/best/new 权重）")
+    mia_timeout: IntProperty(
+        name="推理超时(秒)", default=1800, min=60, max=7200)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.label(text="AI 引擎（Make-It-Animatable）：不配置则只能用几何引擎")
+        col.prop(self, "mia_python")
+        col.prop(self, "mia_root")
+        col.prop(self, "mia_timeout")
+
+
+def _selected_meshes(context):
+    return [o for o in context.selected_objects if o.type == 'MESH']
+
+
+def _report_qc(op, context):
+    rig = get_rig()
+    meshes = work_meshes()
+    if not meshes:
+        return
+    ok, lines = qc.qc_report(rig, meshes, context)
+    _log_step("质检")
+    for ln in lines:
+        _log("  " + ln)
+    op.report({'INFO' if ok else 'WARNING'}, lines[-1])
+
+
+class TPOSE_OT_run_mia(Operator):
+    bl_idname = "tpose.run_mia"
+    bl_label = "AI 一键转 T-pose (MIA)"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("选中网格 → 外部进程跑 Make-It-Animatable → Mixamo 骨架+"
+                      "神经蒙皮权重落回原网格 → 按预测摆 T-pose（live 预览）。"
+                      "任意输入姿势可用。需先在插件偏好设置里配置 MIA 环境")
+
+    def execute(self, context):
+        sc = context.scene
+        objs = _selected_meshes(context)
+        if not objs:
+            self.report({'ERROR'}, "先选中人形模型的网格对象")
+            return {'CANCELLED'}
+        prefs = _addon_prefs(context)
+        if not prefs.mia_python or not prefs.mia_root:
+            self.report({'ERROR'}, "先在 编辑>偏好设置>插件 里配置 MIA Python 与仓库路径")
+            return {'CANCELLED'}
+        _log_step("MIA 引擎")
+        opts = {"pose_prior": sc.tp_pose_prior,
+                "no_fingers": sc.tp_no_fingers,
+                "input_normal": sc.tp_input_normal}
+        try:
+            engine_mia.run_mia(context, objs, prefs, opts, _log)
+        except Exception as e:
+            _log("FAILED: %s" % e)
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        _report_qc(self, context)
+        if sc.tp_auto_bake:
+            try:
+                bpy.ops.tpose.bake_rest()
+            except RuntimeError as e:
+                self.report({'WARNING'}, "自动烘焙失败（预览已保留）: %s" % e)
+        return {'FINISHED'}
+
+
+class TPOSE_OT_run_geo(Operator):
+    bl_idname = "tpose.run_geo"
+    bl_label = "几何一键转 T-pose (兜底)"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("零依赖几何引擎：z 分层估关节 + 体素测地蒙皮 + aim 摆 T。"
+                      "仅适合近直立站姿；手贴身/坐蹲请用 MIA 或分步+人工辅助")
+
+    def execute(self, context):
+        sc = context.scene
+        objs = _selected_meshes(context)
+        if not objs:
+            self.report({'ERROR'}, "先选中人形模型的网格对象")
+            return {'CANCELLED'}
+        _log_step("几何引擎（一键）")
+        try:
+            engine_geo.run_geo(context, objs, method=sc.tp_skin_method,
+                               res=sc.tp_voxel_res,
+                               protect_cloth=sc.tp_protect_cloth,
+                               arm_deg=sc.tp_arm_deg,
+                               straighten_legs=sc.tp_straighten_legs,
+                               shoulder_relax=sc.tp_shoulder_relax, log=_log)
+        except Exception as e:
+            _log("FAILED: %s" % e)
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        _report_qc(self, context)
+        if sc.tp_auto_bake:
+            try:
+                bpy.ops.tpose.bake_rest()
+            except RuntimeError as e:
+                self.report({'WARNING'}, "自动烘焙失败（预览已保留）: %s" % e)
+        return {'FINISHED'}
+
+
+class TPOSE_OT_geo_build(Operator):
+    bl_idname = "tpose.geo_build"
+    bl_label = "G1. 建骨架(估关节)"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("几何引擎分步 1：复制工作副本并按统计落模板骨架（不蒙皮）。"
+                      "关节不准就进编辑模式拖，再跑 G2")
+
+    def execute(self, context):
+        objs = _selected_meshes(context)
+        if not objs:
+            self.report({'ERROR'}, "先选中人形模型的网格对象")
+            return {'CANCELLED'}
+        _log_step("G1 建骨架")
+        try:
+            rig, meshes = engine_geo.build_rig(context, objs, _log)
+        except Exception as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        bpy.ops.object.select_all(action='DESELECT')
+        rig.select_set(True)
+        context.view_layer.objects.active = rig
+        self.report({'INFO'}, "骨架已建（%d 骨）— 拖关节后跑 G2" % len(rig.data.bones))
+        return {'FINISHED'}
+
+
+class TPOSE_OT_geo_skin(Operator):
+    bl_idname = "tpose.geo_skin"
+    bl_label = "G2. 蒙皮"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = "几何引擎分步 2：按当前骨骼位置蒙皮（拖过关节后重跑即可）"
+
+    def execute(self, context):
+        from .core import ensure_object_mode
+        ensure_object_mode(context)   # 提交骨架编辑模式的关节改动，避免用旧位置蒙皮
+        sc = context.scene
+        rig = get_rig()
+        meshes = work_meshes()
+        if not (rig and meshes):
+            self.report({'ERROR'}, "先跑 G1")
+            return {'CANCELLED'}
+        _log_step("G2 蒙皮 (%s)" % sc.tp_skin_method)
+        try:
+            engine_geo.skin_meshes(context, rig, meshes, sc.tp_skin_method,
+                                   sc.tp_voxel_res, sc.tp_protect_cloth,
+                                   sc.tp_shoulder_relax, _log)
+        except Exception as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        self.report({'INFO'}, "蒙皮完成 — 下一步 G3 摆姿势预览")
+        return {'FINISHED'}
+
+
+class TPOSE_OT_geo_pose(Operator):
+    bl_idname = "tpose.geo_pose"
+    bl_label = "G3. 摆姿势(预览)"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("几何引擎分步 3：手臂链逐骨 aim 到目标角（弯肘一并拉直），"
+                      "live 预览不烘焙——看着变形修权重，可反复跑")
+
+    pose: EnumProperty(name="Pose", items=[
+        ('T', "T-pose", "手臂水平"),
+        ('A', "A-pose", "手臂 ~38° 下垂")], default='T')
+
+    def execute(self, context):
+        sc = context.scene
+        rig = get_rig()
+        if not rig:
+            self.report({'ERROR'}, "先跑 G1/G2")
+            return {'CANCELLED'}
+        _log_step("G3 摆 %s-pose（live）" % self.pose)
+        share = 0.25 if sc.tp_shoulder_relax else 0.0
+        if self.pose == 'T':
+            pose_to_t(rig, arm_deg=sc.tp_arm_deg,
+                      straighten_legs=sc.tp_straighten_legs,
+                      clavicle_share=share, context=context)
+        else:
+            pose_to_a(rig, clavicle_share=share, context=context)
+        _report_qc(self, context)
+        return {'FINISHED'}
+
+
+class TPOSE_OT_bake_rest(Operator):
+    bl_idname = "tpose.bake_rest"
+    bl_label = "烘焙为 Rest Pose"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("把当前预览姿势烘焙为新 rest pose（Mysteryem 逐 shape key "
+                      "depsgraph 求值算法——任意旋转姿势下 shape keys / drivers 安全）")
+
+    def execute(self, context):
+        rig = get_rig()
+        meshes = work_meshes()
+        if not (rig and meshes):
+            self.report({'ERROR'}, "没有可烘焙的骨架/网格（先跑引擎）")
+            return {'CANCELLED'}
+        _log_step("烘焙 rest pose")
+        try:
+            bake.apply_pose_as_rest(rig, meshes, context, _log)
+        except Exception as e:
+            _log("FAILED: %s" % e)
+            self.report({'ERROR'}, "烘焙失败（已保持原状）: %s" % e)
+            return {'CANCELLED'}
+        self.report({'INFO'}, "T-pose 已固化为 rest pose")
+        return {'FINISHED'}
+
+
+class TPOSE_OT_qc(Operator):
+    bl_idname = "tpose.qc"
+    bl_label = "质检"
+    bl_description = "对当前结果打分：手臂水平度/肘残余弯曲/左右对称性/拉伸破面"
+
+    def execute(self, context):
+        if not work_meshes():
+            self.report({'ERROR'}, "没有工作网格")
+            return {'CANCELLED'}
+        _report_qc(self, context)
+        return {'FINISHED'}
+
+
+class TPOSE_OT_assign(Operator):
+    bl_idname = "tpose.assign_selection"
+    bl_label = "选中顶点归给…"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("人工辅助：编辑模式框选问题区（手按髋粘连、被手臂带飞的裙摆），"
+                      "强制归给某条骨链或\"非手臂\"")
+
+    target: EnumProperty(name="目标", items=fixes.CHAIN_ITEMS, default='UNARM')
+
+    def execute(self, context):
+        import numpy as np
+        rig = get_rig()
+        ob = context.active_object
+        if not rig or not ob or ob.type != 'MESH' or ob not in work_meshes():
+            self.report({'ERROR'}, "先让工作副本网格处于激活状态并选中顶点")
+            return {'CANCELLED'}
+        was_edit = (ob.mode == 'EDIT')
+        if was_edit:
+            ob.update_from_editmode()
+        sel = [v.index for v in ob.data.vertices if v.select]
+        if not sel:
+            self.report({'ERROR'}, "没有选中的顶点（编辑模式先框选问题区）")
+            return {'CANCELLED'}
+        if was_edit:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        counts = fixes.assign_selection(ob, rig, sel, self.target, np)
+        if was_edit:
+            bpy.ops.object.mode_set(mode='EDIT')
+        _log_step("人工修正 %s: %d 顶点 → %s" % (ob.name, len(sel), self.target))
+        _log("  " + ", ".join("%s:%d" % kv for kv in sorted(counts.items())))
+        self.report({'INFO'}, "已归 %d 顶点 → %s" % (len(sel), self.target))
+        return {'FINISHED'}
+
+
+class TPOSE_OT_fix_smears(Operator):
+    bl_idname = "tpose.fix_smears"
+    bl_label = "剥离拉伸粘连"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("摆姿势后被接触粘连拉出的\"膜\"（按髋的手拖起髋肉），"
+                      "自动从手臂骨剥离，循环到收敛")
+
+    ratio: FloatProperty(name="拉伸比阈值", default=2.5, min=1.5, max=8.0)
+
+    def execute(self, context):
+        import numpy as np
+        rig = get_rig()
+        meshes = work_meshes()
+        if not (rig and meshes):
+            self.report({'ERROR'}, "没有已绑定的工作网格")
+            return {'CANCELLED'}
+        _log_step("剥离拉伸粘连 (ratio>%.1f)" % self.ratio)
+        n = fixes.fix_smears(rig, meshes, context, np, self.ratio, _log)
+        self.report({'INFO'}, "已从手臂骨剥离 %d 个粘连顶点" % n)
+        return {'FINISHED'}
+
+
+class TPOSE_OT_smooth(Operator):
+    bl_idname = "tpose.smooth_weights"
+    bl_label = "平滑权重"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = "全部骨权重平滑，缝合修正后的硬边界"
+
+    factor: FloatProperty(name="强度", default=0.5, min=0.0, max=1.0)
+    repeat: IntProperty(name="迭代", default=3, min=1, max=10)
+
+    def execute(self, context):
+        meshes = work_meshes()
+        if not meshes:
+            self.report({'ERROR'}, "没有工作网格")
+            return {'CANCELLED'}
+        n = fixes.smooth_weights(meshes, context, self.factor, self.repeat)
+        _log("平滑了 %d 个网格的权重 (%.2f x%d)" % (n, self.factor, self.repeat))
+        self.report({'INFO'}, "平滑了 %d 个网格" % n)
+        return {'FINISHED'}
+
+
+class TPOSE_PT_main(Panel):
+    bl_label = "Tpose Change"
+    bl_idname = "TPOSE_PT_main"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Tpose"
+
+    def draw(self, context):
+        sc = context.scene
+        layout = self.layout
+
+        box = layout.box()
+        box.label(text="AI 引擎（任意姿势）", icon='SHADERFX')
+        box.prop(sc, "tp_pose_prior")
+        row = box.row(align=True)
+        row.prop(sc, "tp_no_fingers")
+        row.prop(sc, "tp_input_normal")
+        box.operator("tpose.run_mia", icon='PLAY')
+
+        box = layout.box()
+        box.label(text="几何引擎（近直立姿势）", icon='OUTLINER_OB_ARMATURE')
+        box.prop(sc, "tp_skin_method", text="蒙皮")
+        if sc.tp_skin_method == 'VOXEL':
+            box.prop(sc, "tp_voxel_res")
+        else:
+            box.prop(sc, "tp_protect_cloth")
+        box.prop(sc, "tp_arm_deg")
+        box.prop(sc, "tp_straighten_legs")
+        box.prop(sc, "tp_shoulder_relax")
+        box.operator("tpose.run_geo", icon='PLAY')
+        col = box.column(align=True)
+        col.operator("tpose.geo_build")
+        col.operator("tpose.geo_skin")
+        row = col.row(align=True)
+        op = row.operator("tpose.geo_pose", text="G3: T")
+        op.pose = 'T'
+        op = row.operator("tpose.geo_pose", text="G3: A")
+        op.pose = 'A'
+
+        box = layout.box()
+        box.label(text="修正与收尾", icon='TOOL_SETTINGS')
+        box.operator("tpose.qc", icon='CHECKMARK')
+        box.operator("tpose.fix_smears", icon='SCULPTMODE_HLT')
+        box.operator_menu_enum("tpose.assign_selection", "target",
+                               text="选中顶点归给…", icon='GROUP_VERTEX')
+        box.operator("tpose.smooth_weights", icon='MOD_SMOOTH')
+        layout.prop(sc, "tp_auto_bake")
+        layout.operator("tpose.bake_rest", icon='ARMATURE_DATA')
+
+
+CLASSES = (TposePreferences, TPOSE_OT_run_mia, TPOSE_OT_run_geo,
+           TPOSE_OT_geo_build, TPOSE_OT_geo_skin, TPOSE_OT_geo_pose,
+           TPOSE_OT_bake_rest, TPOSE_OT_qc, TPOSE_OT_assign,
+           TPOSE_OT_fix_smears, TPOSE_OT_smooth, TPOSE_PT_main)
+
+
+def register():
+    for c in CLASSES:
+        bpy.utils.register_class(c)
+    sc = bpy.types.Scene
+    sc.tp_pose_prior = EnumProperty(
+        name="姿势先验", default='NO',
+        description="已知输入大致姿势时给 MIA 提示，可提高 pose-to-rest 稳定性",
+        items=[('NO', "未知/任意", "不给先验"),
+               ('T', "近 T-pose", ""), ('A', "近 A-pose", ""),
+               ('BIG', "近 大-pose", "手臂高举")])
+    sc.tp_no_fingers = BoolProperty(
+        name="不要手指骨", default=False,
+        description="手指权重并回手骨（手指姿势混乱的提取件建议勾选）")
+    sc.tp_input_normal = BoolProperty(
+        name="法线增强", default=False,
+        description="MIA 的法线增强模式（网格法线干净时可提高权重质量）")
+    sc.tp_skin_method = EnumProperty(
+        name="蒙皮", default='VOXEL',
+        items=[('VOXEL', "体素测地", "实心雕像 BFS；重叠游戏网格最优"),
+               ('RIGID', "欧氏最近骨", "快速回退")])
+    sc.tp_voxel_res = IntProperty(name="体素分辨率", default=112, min=48, max=192)
+    sc.tp_protect_cloth = BoolProperty(
+        name="保护布料", default=True,
+        description="RIGID 蒙皮时把独立披风/裙网格整体禁入手臂骨")
+    sc.tp_arm_deg = FloatProperty(
+        name="T 手臂角", default=0.0, min=0.0, max=95.0,
+        description="与竖直的夹角；0=自动(82°——完全水平的 90° 常顶进肩部)")
+    sc.tp_straighten_legs = BoolProperty(
+        name="拉直腿", default=False,
+        description="把大腿/小腿 aim 到竖直（contrapposto 站姿矫正）")
+    sc.tp_shoulder_relax = BoolProperty(
+        name="肩部柔化", default=True,
+        description="蒙皮后柔化手臂/锁骨权重过渡带 + 锁骨分担 25% 抬臂旋转，"
+                    "消除肩头折痕/塌陷")
+    sc.tp_auto_bake = BoolProperty(
+        name="完成后自动烘焙 rest pose", default=False,
+        description="不勾选则停在 live 预览，检查/修正后手动烘焙（推荐）")
+
+
+def unregister():
+    sc = bpy.types.Scene
+    for p in ("tp_pose_prior", "tp_no_fingers", "tp_input_normal",
+              "tp_skin_method", "tp_voxel_res", "tp_protect_cloth",
+              "tp_arm_deg", "tp_straighten_legs", "tp_shoulder_relax",
+              "tp_auto_bake"):
+        delattr(sc, p)
+    for c in reversed(CLASSES):
+        bpy.utils.unregister_class(c)
