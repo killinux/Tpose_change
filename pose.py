@@ -113,6 +113,48 @@ def pose_limbs(rig, arm_deg, leg_deg=0.0, straighten_legs=False,
     bpy.ops.object.mode_set(mode='OBJECT')
 
 
+def normalize_pose(rig, context=None):
+    """T 姿态精修（烘焙前最后一步）：手臂链水平 ±X、腿链竖直 -Z、
+    颈/头 +Z；脚不动（高跟鞋俯仰是模型固有形态，拉平会毁鞋）。
+
+    与 pose_limbs 的区别：不 clear_pose——在 MIA 预测姿势的基础上
+    逐骨 rotation_difference 做最小旋转精修（不引入 twist），把
+    QC 里的臂角/肘弯残余收到 0。"""
+    ctx = context or bpy.context
+    ctx.view_layer.objects.active = rig
+    if ctx.object and ctx.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.object.mode_set(mode='POSE')
+    roles = bones_by_role(rig)
+    px = None
+    if 'pelvis' in roles:
+        pb = rig.pose.bones.get(roles['pelvis'])
+        if pb:
+            px = pb.head.x
+
+    def side_sign(role, default):
+        nm = roles.get(role)
+        if nm and px is not None:
+            h = rig.pose.bones[nm].head.x
+            if abs(h - px) > 1e-6:
+                return 1.0 if h > px else -1.0
+        return default
+
+    for side, default in (('L', -1.0), ('R', 1.0)):
+        s = side_sign('%s_arm' % side, default)
+        tdir = Vector((s, 0.0, 0.0))
+        for role in ('%s_arm' % side, '%s_forearm' % side, '%s_hand' % side):
+            if role in roles:
+                aim_bone(rig, roles[role], tdir)
+        for role in ('%s_thigh' % side, '%s_shin' % side):
+            if role in roles:
+                aim_bone(rig, roles[role], Vector((0.0, 0.0, -1.0)))
+    for role in ('neck', 'head'):
+        if role in roles:
+            aim_bone(rig, roles[role], Vector((0.0, 0.0, 1.0)))
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+
 def pose_to_t(rig, arm_deg=0.0, straighten_legs=False, clavicle_share=0.25,
               context=None):
     """T-pose：手臂水平（默认 82°——完全水平的 90° 在多数模型上会顶进肩部，

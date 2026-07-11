@@ -105,6 +105,7 @@ def debleed_torso(rig, meshes, context, np, radius_scale=1.0, log=None):
     top = np.asarray(rig.data.bones[top_role].head_local, dtype=float)
     H = float(rig.dimensions.z) or float(np.linalg.norm(top - pel)) * 3.0
     R = 0.14 * H * radius_scale
+    neck_z = float(top[2])
     seg = [(pel, top)]
     limb = limb_bone_names(rig)
     total = 0
@@ -127,7 +128,9 @@ def debleed_torso(rig, meshes, context, np, radius_scale=1.0, log=None):
                 if ge.group in gi:
                     aw[v.index] += ge.weight
         domain = aw > 0.02                       # 带臂权重的子图
-        seeds = (aw > 0.6) & (d_axis > R)        # 确定是手臂
+        # 种子=确定是手臂：离躯干轴够远，或高过颈根（举手/托腮的前臂
+        # 整条都在躯干圆柱内，只有"颈上高位"能把它认出来）
+        seeds = (aw > 0.6) & ((d_axis > R) | (co[:, 2] > neck_z + 0.02))
         suspect = domain & (d_axis < R)          # 圆柱内的可疑区
         if not suspect.any():
             continue
@@ -180,6 +183,33 @@ def debleed_torso(rig, meshes, context, np, radius_scale=1.0, log=None):
                     continue                     # 岛内够得着手臂 → reach 已裁决
                 if float(aw[mask].mean()) > 0.5:
                     strip[mask] = False          # 纯臂权重岛=手臂附件，保留
+        # 大块保护：单个剥离连通块到肢体级体量（>800 顶点）大概率是判据
+        # 失明的真肢体（贴脸前臂 1913 顶点差点被剥给头的教训），放弃该块
+        if strip.any():
+            em2 = strip[ev[:, 0]] & strip[ev[:, 1]]
+            f0, f1 = ev[em2, 0], ev[em2, 1]
+            comp = np.full(n, -1, np.int64)
+            nc = 0
+            for s0 in np.nonzero(strip)[0]:
+                if comp[s0] >= 0:
+                    continue
+                fr = np.zeros(n, bool)
+                fr[s0] = True
+                for _ in range(2000):
+                    m0 = fr[f0] & ~fr[f1]
+                    m1 = fr[f1] & ~fr[f0]
+                    if not (m0.any() or m1.any()):
+                        break
+                    fr[f1[m0]] = True
+                    fr[f0[m1]] = True
+                comp[fr] = nc
+                nc += 1
+            for kk in range(nc):
+                mk = comp == kk
+                cnt = int(mk.sum())
+                if cnt > 800:
+                    strip[mk] = False
+                    log("  %s: 放弃 %d 顶点剥离大块（肢体级体量）" % (o.name, cnt))
         sel = np.nonzero(strip)[0].tolist()
         if not sel:
             continue

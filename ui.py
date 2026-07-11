@@ -5,9 +5,9 @@ from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty,
                        StringProperty)
 from bpy.types import AddonPreferences, Operator, Panel
 
-from . import bake, engine_geo, engine_mia, fixes, qc
-from .core import _log, _log_step, get_rig, work_meshes
-from .pose import pose_to_a, pose_to_t
+from . import bake, engine_geo, engine_mia, fixes, qc, refine
+from .core import _log, _log_step, get_rig, merge_fragments, work_meshes
+from .pose import normalize_pose, pose_to_a, pose_to_t
 
 
 def _addon_prefs(context):
@@ -49,6 +49,78 @@ def _report_qc(op, context):
     for ln in lines:
         _log("  " + ln)
     op.report({'INFO' if ok else 'WARNING'}, lines[-1])
+
+
+class TPOSE_OT_merge(Operator):
+    bl_idname = "tpose.merge_fragments"
+    bl_label = "0. 合并碎片件"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("多部件提取件复制合并为单网格并焊接重合顶点——碎片"
+                      "边界结构性闭合，肩臂交界不再撕裂（原件不动）。"
+                      "合并结果自动选中，直接跑引擎即可")
+
+    weld_dist: FloatProperty(name="焊接距离", default=0.0005, min=0.00005,
+                             max=0.01, precision=5, subtype='DISTANCE',
+                             description="碎片边界成对重合顶点的焊接阈值")
+
+    def execute(self, context):
+        objs = _selected_meshes(context)
+        if len(objs) < 2:
+            self.report({'ERROR'}, "至少选中 2 个网格")
+            return {'CANCELLED'}
+        _log_step("合并碎片件")
+        try:
+            merged = merge_fragments(context, objs, self.weld_dist, _log)
+        except Exception as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        self.report({'INFO'}, "已合并为 %s（%d 顶点）"
+                    % (merged.name, len(merged.data.vertices)))
+        return {'FINISHED'}
+
+
+class TPOSE_OT_run_full(Operator):
+    bl_idname = "tpose.run_full"
+    bl_label = "一键原理版 (MIA 全流程)"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("实测定型配方：合并碎片→MIA→躯干净化→全局权重正则化→"
+                      "姿态归一→烘焙+精修收尾（CS 增量/回正/弹性松弛/落地）。"
+                      "肩部柔化自动跳过（正则化取代）。做动画再点\"二遍重绑\"")
+
+    def execute(self, context):
+        import numpy as np
+        sc = context.scene
+        objs = _selected_meshes(context)
+        if not objs:
+            self.report({'ERROR'}, "先选中人形模型的网格对象")
+            return {'CANCELLED'}
+        prefs = _addon_prefs(context)
+        if not prefs.mia_python or not prefs.mia_root:
+            self.report({'ERROR'}, "先在 编辑>偏好设置>插件 里配置 MIA Python 与仓库路径")
+            return {'CANCELLED'}
+        _log_step("一键原理版")
+        try:
+            if len(objs) > 1 and sc.tp_merge_first:
+                objs = [merge_fragments(context, objs, log=_log)]
+            opts = {"pose_prior": sc.tp_pose_prior,
+                    "no_fingers": sc.tp_no_fingers,
+                    "input_normal": sc.tp_input_normal,
+                    "orient": sc.tp_orient,
+                    "shoulder_relax": False}   # w_solve 取代肩部柔化
+            engine_mia.run_mia(context, objs, prefs, opts, _log)
+            rig = get_rig()
+            meshes = work_meshes()
+            n = fixes.debleed_torso(rig, meshes, context, np, 1.0, _log)
+            _log("躯干净化: %d 顶点" % n)
+            refine.regularize_weights(rig, meshes, np, log=_log)
+            normalize_pose(rig, context)
+            _log("姿态归一完成（臂±X/腿-Z/颈头+Z，脚不动）")
+            res = bpy.ops.tpose.bake_finish()
+        except Exception as e:
+            _log("FAILED: %s" % e)
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        return {'FINISHED'} if 'FINISHED' in res else {'CANCELLED'}
 
 
 class TPOSE_OT_run_mia(Operator):
@@ -356,6 +428,129 @@ class TPOSE_OT_smooth(Operator):
         return {'FINISHED'}
 
 
+class TPOSE_OT_solve_weights(Operator):
+    bl_idname = "tpose.solve_weights"
+    bl_label = "全局权重正则化"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("min Σ|w-ŵ|²+λΣ边|wi-wj|² 全局求解：边图平滑项吃掉"
+                      "逐顶点神经权重噪声（腋窝瓦楞/肩部折痕根因），"
+                      "取代所有局部平滑补丁")
+
+    lam: FloatProperty(name="λ 平滑强度", default=8.0, min=0.5, max=50.0)
+    iters: IntProperty(name="迭代", default=80, min=10, max=300)
+
+    def execute(self, context):
+        import numpy as np
+        rig = get_rig()
+        meshes = work_meshes()
+        if not (rig and meshes):
+            self.report({'ERROR'}, "没有已绑定的工作网格")
+            return {'CANCELLED'}
+        _log_step("全局权重正则化 (λ=%g, %d 迭代)" % (self.lam, self.iters))
+        n = refine.regularize_weights(rig, meshes, np, self.lam, self.iters, _log)
+        self.report({'INFO'}, "重写 %d 顶点的权重" % n)
+        return {'FINISHED'}
+
+
+class TPOSE_OT_normalize(Operator):
+    bl_idname = "tpose.normalize_pose"
+    bl_label = "姿态归一 (T 精修)"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("在 MIA 预测姿势基础上逐骨最小旋转精修：手臂链水平 ±X、"
+                      "腿链竖直 -Z、颈/头 +Z；脚不动（保留高跟鞋俯仰）。"
+                      "把 QC 的臂角/肘弯残余收到 0")
+
+    def execute(self, context):
+        rig = get_rig()
+        if not rig:
+            self.report({'ERROR'}, "没有骨架（先跑引擎）")
+            return {'CANCELLED'}
+        _log_step("姿态归一")
+        normalize_pose(rig, context)
+        _report_qc(self, context)
+        return {'FINISHED'}
+
+
+class TPOSE_OT_bake_finish(Operator):
+    bl_idname = "tpose.bake_finish"
+    bl_label = "烘焙 + 精修收尾"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("原理版收尾：CS 增量（烘焙前求、烘焙后叠，消权重噪声"
+                      "折痕）→ 烘焙 rest pose → 绕踝回正 → 弹性松弛（恢复"
+                      "原始边长收残余拉伸）→ 落地。各步可用上方开关控制")
+
+    def execute(self, context):
+        import numpy as np
+        sc = context.scene
+        rig = get_rig()
+        meshes = work_meshes()
+        if not (rig and meshes):
+            self.report({'ERROR'}, "没有可烘焙的骨架/网格（先跑引擎）")
+            return {'CANCELLED'}
+        _log_step("烘焙 + 精修收尾")
+        deltas = {}
+        if sc.tp_cs_delta:
+            deltas = refine.compute_cs_deltas(meshes, context, np, log=_log)
+        try:
+            res = bpy.ops.tpose.bake_rest()
+        except RuntimeError as e:
+            self.report({'ERROR'}, "烘焙失败: %s" % e)
+            return {'CANCELLED'}
+        if 'FINISHED' not in res:
+            return {'CANCELLED'}
+        for o in meshes:
+            d = deltas.get(o.name)
+            if d is not None:
+                refine.apply_world_displacement(o, d, np)
+        if deltas:
+            _log("CS 增量已叠加 (%d 网格)" % len(deltas))
+        if sc.tp_upright:
+            refine.upright(rig, meshes, context, np, log=_log)
+        if sc.tp_relax:
+            refine.elastic_relax(meshes, context, np, log=_log)
+        refine.reground(rig, meshes, context, np, log=_log)
+        _report_qc(self, context)
+        return {'FINISHED'}
+
+
+class TPOSE_OT_rebind(Operator):
+    bl_idname = "tpose.rebind_weights"
+    bl_label = "二遍重绑 (动画级权重)"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("烘焙好的 T-pose 成品再喂 MIA 重出权重并原地替换"
+                      "（骨架/几何/姿势全不动）：T-pose 输入在分布内，权重"
+                      "天生干净（实测躯干零臂渗漏），自动接全局正则化。"
+                      "要做动画/导出 MMD 时用")
+
+    def execute(self, context):
+        import numpy as np
+        sc = context.scene
+        rig = get_rig()
+        meshes = work_meshes()
+        if not (rig and meshes):
+            self.report({'ERROR'}, "没有已烘焙的工作网格")
+            return {'CANCELLED'}
+        prefs = _addon_prefs(context)
+        if not prefs.mia_python or not prefs.mia_root:
+            self.report({'ERROR'}, "先在 编辑>偏好设置>插件 里配置 MIA Python 与仓库路径")
+            return {'CANCELLED'}
+        _log_step("二遍重绑")
+        opts = {"pose_prior": 'NO',
+                "no_fingers": sc.tp_no_fingers,
+                "input_normal": sc.tp_input_normal}
+        try:
+            refine.rebind_weights(context, rig, meshes, prefs, opts, np, _log)
+        except Exception as e:
+            _log("FAILED: %s" % e)
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        if sc.tp_limit4:
+            refine.limit_influences(rig, meshes, np, 4, _log)
+        self.report({'INFO'}, "二遍权重已替换（含全局正则化%s）"
+                    % ("，已限 4 影响" if sc.tp_limit4 else ""))
+        return {'FINISHED'}
+
+
 class TPOSE_PT_main(Panel):
     bl_label = "Tpose Change"
     bl_idname = "TPOSE_PT_main"
@@ -374,6 +569,9 @@ class TPOSE_PT_main(Panel):
         row.prop(sc, "tp_no_fingers")
         row.prop(sc, "tp_input_normal")
         box.prop(sc, "tp_orient")
+        box.prop(sc, "tp_merge_first")
+        box.operator("tpose.merge_fragments", icon='AUTOMERGE_ON')
+        box.operator("tpose.run_full", icon='SHADERFX')
         box.operator("tpose.run_mia", icon='PLAY')
 
         box = layout.box()
@@ -403,17 +601,31 @@ class TPOSE_PT_main(Panel):
         box.operator_menu_enum("tpose.assign_selection", "target",
                                text="选中顶点归给…", icon='GROUP_VERTEX')
         box.operator("tpose.smooth_weights", icon='MOD_SMOOTH')
+        box.operator("tpose.solve_weights", icon='MOD_VERTEX_WEIGHT')
+        box.operator("tpose.normalize_pose", icon='CON_ROTLIKE')
         layout.prop(sc, "tp_shoulder_relax")
         layout.prop(sc, "tp_ground")
         layout.prop(sc, "tp_auto_bake")
         layout.operator("tpose.bake_rest", icon='ARMATURE_DATA')
 
+        box = layout.box()
+        box.label(text="精修收尾 / 动画", icon='MODIFIER')
+        row = box.row(align=True)
+        row.prop(sc, "tp_cs_delta")
+        row.prop(sc, "tp_upright")
+        row.prop(sc, "tp_relax")
+        box.operator("tpose.bake_finish", icon='ARMATURE_DATA')
+        box.prop(sc, "tp_limit4")
+        box.operator("tpose.rebind_weights", icon='MOD_VERTEX_WEIGHT')
 
-CLASSES = (TposePreferences, TPOSE_OT_run_mia, TPOSE_OT_run_geo,
+
+CLASSES = (TposePreferences, TPOSE_OT_merge, TPOSE_OT_run_full,
+           TPOSE_OT_run_mia, TPOSE_OT_run_geo,
            TPOSE_OT_geo_build, TPOSE_OT_geo_skin, TPOSE_OT_geo_pose,
            TPOSE_OT_bake_rest, TPOSE_OT_qc, TPOSE_OT_debleed_torso,
            TPOSE_OT_assign, TPOSE_OT_fix_smears, TPOSE_OT_smooth,
-           TPOSE_PT_main)
+           TPOSE_OT_solve_weights, TPOSE_OT_normalize, TPOSE_OT_bake_finish,
+           TPOSE_OT_rebind, TPOSE_PT_main)
 
 
 def register():
@@ -460,6 +672,25 @@ def register():
     sc.tp_auto_bake = BoolProperty(
         name="完成后自动烘焙 rest pose", default=False,
         description="不勾选则停在 live 预览，检查/修正后手动烘焙（推荐）")
+    sc.tp_merge_first = BoolProperty(
+        name="多件先合并", default=True,
+        description="一键原理版流程中，多个选中网格先合并焊接为单网格"
+                    "（碎片提取件推荐——交界不撕裂；分件模型要保持独立可关）")
+    sc.tp_cs_delta = BoolProperty(
+        name="CS 增量", default=True,
+        description="烘焙时叠加 Corrective Smooth(1.0/30/长度加权) 形变增量，"
+                    "消权重噪声折痕（实测应变均值再降 ~20%）")
+    sc.tp_upright = BoolProperty(
+        name="回正", default=True,
+        description="烘焙后绕踝中点把身体前后倾转正（颈回到踝正上方）")
+    sc.tp_relax = BoolProperty(
+        name="弹性松弛", default=True,
+        description="恢复原始边长的约束投影，收掉摆姿势残余拉伸（只动畸变区，"
+                    "权重不碰）")
+    sc.tp_limit4 = BoolProperty(
+        name="限 4 影响 (MMD)", default=False,
+        description="二遍重绑后每顶点只留 top-4 骨骼影响并重归一——"
+                    "MMD/游戏格式(BDEF4)导出必需")
 
 
 def unregister():
@@ -467,7 +698,8 @@ def unregister():
     for p in ("tp_pose_prior", "tp_no_fingers", "tp_input_normal",
               "tp_skin_method", "tp_voxel_res", "tp_protect_cloth",
               "tp_arm_deg", "tp_straighten_legs", "tp_shoulder_relax",
-              "tp_orient", "tp_ground", "tp_auto_bake"):
+              "tp_orient", "tp_ground", "tp_auto_bake", "tp_merge_first",
+              "tp_cs_delta", "tp_upright", "tp_relax", "tp_limit4"):
         delattr(sc, p)
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

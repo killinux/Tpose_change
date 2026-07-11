@@ -12,7 +12,7 @@
 bl_info = {
     "name": "Tpose Change",
     "author": "ble_work",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (3, 6, 0),
     "location": "3D 视图 > N 面板 > Tpose",
     "description": "无骨骼任意姿势人形网格转 T-pose（AI 引擎 + 几何兜底）",
@@ -21,9 +21,11 @@ bl_info = {
 
 import importlib
 
-from . import core, bones, skin, pose, bake, qc, fixes, engine_geo, engine_mia, ui
+from . import (core, bones, skin, pose, bake, qc, fixes, refine, engine_geo,
+               engine_mia, ui)
 
-_MODULES = (core, bones, skin, pose, bake, qc, fixes, engine_geo, engine_mia, ui)
+_MODULES = (core, bones, skin, pose, bake, qc, fixes, refine, engine_geo,
+            engine_mia, ui)
 
 if "bpy" in locals():
     for _m in _MODULES:

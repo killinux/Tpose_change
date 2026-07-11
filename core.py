@@ -99,6 +99,57 @@ def duplicate_to_work(objs, log=None):
     return copies
 
 
+def merge_fragments(context, objs, dist=0.0005, log=None):
+    """碎片提取件合并为单网格：复制(世界变换烘入)→join→焊接重合顶点。
+
+    碎片边界是成对重合顶点——MIA 逐顶点赋权两侧不一致，连通性修复
+    跨不过未焊接边界（第五样本肩臂交界撕裂的根因）。合并+焊接（0.5mm）
+    后交界结构性闭合，权重平滑/弹性松弛都能跨过去。原件不动，
+    返回新对象 <激活对象名>_merged（已选中并激活，可直接跑引擎）。"""
+    import bmesh
+    log = log or (lambda m: None)
+    ensure_object_mode(context)
+    meshes = [o for o in objs if o.type == 'MESH']
+    if len(meshes) < 2:
+        raise RuntimeError("至少选中 2 个网格才需要合并")
+    base = context.view_layer.objects.active
+    base_name = base.name if (base and base in meshes) else meshes[0].name
+    # 合并件放专用集合（放场景根会渲染排除不掉、也碍视线）
+    src_coll = bpy.data.collections.get("TP_Src")
+    if src_coll is None:
+        src_coll = bpy.data.collections.new("TP_Src")
+        context.scene.collection.children.link(src_coll)
+    copies = []
+    for o in meshes:
+        nd = o.data.copy()
+        nd.transform(o.matrix_world, shape_keys=True)
+        no = bpy.data.objects.new(o.name + ".mg", nd)
+        src_coll.objects.link(no)
+        copies.append(no)
+    bpy.ops.object.select_all(action='DESELECT')
+    for c in copies:
+        c.select_set(True)
+    context.view_layer.objects.active = copies[0]
+    bpy.ops.object.join()
+    merged = copies[0]
+    merged.name = base_name + "_merged"
+    merged.data.name = merged.name
+    bm = bmesh.new()
+    bm.from_mesh(merged.data)
+    nv0 = len(bm.verts)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=dist)
+    bm.to_mesh(merged.data)
+    bm.free()
+    merged.data.update()
+    log("合并 %d 件 → %s: 焊接 %d 重合顶点 (%d→%d)"
+        % (len(meshes), merged.name, nv0 - len(merged.data.vertices),
+           nv0, len(merged.data.vertices)))
+    bpy.ops.object.select_all(action='DESELECT')
+    merged.select_set(True)
+    context.view_layer.objects.active = merged
+    return merged
+
+
 def work_meshes():
     coll = bpy.data.collections.get(WORK_COLL)
     if not coll:
