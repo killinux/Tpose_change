@@ -81,6 +81,116 @@ def assign_selection(ob, rig, sel, target, np):
     return dict(counts)
 
 
+def debleed_torso(rig, meshes, context, np, radius_scale=1.0, log=None):
+    """躯干净化（图连通版）：剥掉"够不着真手臂"的手臂权重泄漏。
+
+    针对"手贴身姿势（叉腰/手按髋）导致神经权重把髋部的肉分给手骨"的
+    经典泄漏。判据是**网格连通性**——手的肉沿手臂图路径连到肩、髋的肉
+    连到躯干，而接触只是穿插并不焊接顶点：
+      1. 种子 = 确定是手臂的顶点（臂权重>0.6 且离躯干轴 > 0.14×身高）；
+      2. 在"带臂权重"的顶点子图上从种子做 BFS；
+      3. 可达 = 真手臂（保留）；不可达且在躯干圆柱内 = 泄漏（剥给最近
+         非手臂骨）。
+    位置版/拉伸版判据都会误伤真手（实测教训：叉腰的手在静置时就在
+    躯干圆柱里）。返回处理顶点总数。"""
+    from .skin import seg_dists
+    log = log or (lambda m: None)
+    if context.object and context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    roles = bones_by_role(rig)
+    if 'pelvis' not in roles:
+        return 0
+    pel = np.asarray(rig.data.bones[roles['pelvis']].head_local, dtype=float)
+    top_role = roles.get('neck') or roles.get('chest') or roles['pelvis']
+    top = np.asarray(rig.data.bones[top_role].head_local, dtype=float)
+    H = float(rig.dimensions.z) or float(np.linalg.norm(top - pel)) * 3.0
+    R = 0.14 * H * radius_scale
+    seg = [(pel, top)]
+    limb = limb_bone_names(rig)
+    total = 0
+    for o in meshes:
+        gi = {g.index for g in o.vertex_groups if g.name in limb}
+        if not gi:
+            continue
+        me = o.data
+        n = len(me.vertices)
+        ne = len(me.edges)
+        if not n or not ne:
+            continue
+        co = np.empty(n * 3, np.float32)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3).astype(float)
+        d_axis = seg_dists(co, seg, np)[:, 0]
+        aw = np.zeros(n)
+        for v in me.vertices:
+            for ge in v.groups:
+                if ge.group in gi:
+                    aw[v.index] += ge.weight
+        domain = aw > 0.02                       # 带臂权重的子图
+        seeds = (aw > 0.6) & (d_axis > R)        # 确定是手臂
+        suspect = domain & (d_axis < R)          # 圆柱内的可疑区
+        if not suspect.any():
+            continue
+        if not seeds.any():
+            continue                             # 没有安全种子，不动
+        ev = np.empty(ne * 2, np.int32)
+        me.edges.foreach_get("vertices", ev)
+        ev = ev.reshape(-1, 2)
+        # 只保留两端都在 domain 里的边，做多源 BFS
+        em = domain[ev[:, 0]] & domain[ev[:, 1]]
+        e0, e1 = ev[em, 0], ev[em, 1]
+        reach = seeds.copy()
+        for _ in range(600):                     # 上限护栏（臂长的图跳数）
+            m0 = reach[e0] & ~reach[e1]
+            m1 = reach[e1] & ~reach[e0]
+            if not (m0.any() or m1.any()):
+                break
+            reach[e1[m0]] = True
+            reach[e0[m1]] = True
+
+        # 无种子的独立岛（手/手镯常被拆成单独岛，整岛都在圆柱内够不着种子）：
+        # 按整岛臂权重占比裁决——纯臂权重岛是手臂附件（保留），
+        # 臂权重只占小头的混合岛才是泄漏补丁（剥）。
+        strip = suspect & ~reach
+        if strip.any():
+            cand = np.nonzero(strip)[0]
+            # 岛屿标记：在全边图上从 strip 顶点扩散出各自的岛
+            island = np.full(n, -1, np.int64)
+            nid = 0
+            cand_set = strip.copy()
+            for s in cand:
+                if island[s] >= 0:
+                    continue
+                fr = np.zeros(n, bool)
+                fr[s] = True
+                seen = fr.copy()
+                island[s] = nid
+                for _ in range(2000):
+                    m0 = seen[ev[:, 0]] & ~seen[ev[:, 1]]
+                    m1 = seen[ev[:, 1]] & ~seen[ev[:, 0]]
+                    if not (m0.any() or m1.any()):
+                        break
+                    seen[ev[m0, 1]] = True
+                    seen[ev[m1, 0]] = True
+                island[seen & (island < 0)] = nid
+                nid += 1
+            for k in range(nid):
+                mask = island == k
+                if seeds[mask].any() or reach[mask].any():
+                    continue                     # 岛内够得着手臂 → reach 已裁决
+                if float(aw[mask].mean()) > 0.5:
+                    strip[mask] = False          # 纯臂权重岛=手臂附件，保留
+        sel = np.nonzero(strip)[0].tolist()
+        if not sel:
+            continue
+        assign_selection(o, rig, sel, 'UNARM', np)
+        total += len(sel)
+        log("  %s: 剥离 %d 个够不着手臂的泄漏顶点（可疑 %d，保留真手 %d）"
+            % (o.name, len(sel), int(suspect.sum()),
+               int((suspect & reach).sum())))
+    return total
+
+
 def fix_smears(rig, meshes, context, np, ratio=2.5, log=None):
     """剥离"接触粘连膜"：拉伸超 ratio 的边上、仍带手臂权重的顶点，
     改归最近的非手臂骨；循环到收敛（≤6 轮）。返回处理顶点总数。"""

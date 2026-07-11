@@ -72,7 +72,8 @@ class TPOSE_OT_run_mia(Operator):
         _log_step("MIA 引擎")
         opts = {"pose_prior": sc.tp_pose_prior,
                 "no_fingers": sc.tp_no_fingers,
-                "input_normal": sc.tp_input_normal}
+                "input_normal": sc.tp_input_normal,
+                "orient": sc.tp_orient}
         try:
             engine_mia.run_mia(context, objs, prefs, opts, _log)
         except Exception as e:
@@ -223,6 +224,20 @@ class TPOSE_OT_bake_rest(Operator):
             _log("FAILED: %s" % e)
             self.report({'ERROR'}, "烘焙失败（已保持原状）: %s" % e)
             return {'CANCELLED'}
+        if context.scene.tp_ground:
+            import numpy as np
+            zmin = None
+            for o in meshes:
+                n = len(o.data.vertices)
+                if not n:
+                    continue
+                co = np.empty(n * 3, np.float32)
+                o.data.vertices.foreach_get("co", co)
+                z = co.reshape(-1, 3)[:, 2].min()
+                zmin = z if zmin is None else min(zmin, z)
+            if zmin is not None and abs(zmin) > 1e-6:
+                rig.location.z -= float(zmin)   # 网格挂在 rig 下，一起落地
+                _log("落地: 整体下移 %.4f（脚底贴 z=0）" % float(zmin))
         self.report({'INFO'}, "T-pose 已固化为 rest pose")
         return {'FINISHED'}
 
@@ -271,6 +286,30 @@ class TPOSE_OT_assign(Operator):
         _log_step("人工修正 %s: %d 顶点 → %s" % (ob.name, len(sel), self.target))
         _log("  " + ", ".join("%s:%d" % kv for kv in sorted(counts.items())))
         self.report({'INFO'}, "已归 %d 顶点 → %s" % (len(sel), self.target))
+        return {'FINISHED'}
+
+
+class TPOSE_OT_debleed_torso(Operator):
+    bl_idname = "tpose.debleed_torso"
+    bl_label = "躯干净化"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("躯干轴心区（腰/髋/胸核心）的顶点剥掉手臂权重——专治"
+                      "叉腰/手按髋姿势下神经权重把髋部的肉分给手骨的泄漏。"
+                      "按静置位置判定，不会误伤真手臂（建议先于'剥离拉伸粘连'使用）")
+
+    radius_scale: FloatProperty(name="半径系数", default=1.0, min=0.5, max=2.0,
+                                description="躯干圆柱半径 = 0.14×身高×系数")
+
+    def execute(self, context):
+        import numpy as np
+        rig = get_rig()
+        meshes = work_meshes()
+        if not (rig and meshes):
+            self.report({'ERROR'}, "没有已绑定的工作网格")
+            return {'CANCELLED'}
+        _log_step("躯干净化 (scale=%.2f)" % self.radius_scale)
+        n = fixes.debleed_torso(rig, meshes, context, np, self.radius_scale, _log)
+        self.report({'INFO'}, "躯干带剥离 %d 个顶点的手臂权重" % n)
         return {'FINISHED'}
 
 
@@ -333,6 +372,7 @@ class TPOSE_PT_main(Panel):
         row = box.row(align=True)
         row.prop(sc, "tp_no_fingers")
         row.prop(sc, "tp_input_normal")
+        box.prop(sc, "tp_orient")
         box.operator("tpose.run_mia", icon='PLAY')
 
         box = layout.box()
@@ -358,18 +398,21 @@ class TPOSE_PT_main(Panel):
         box = layout.box()
         box.label(text="修正与收尾", icon='TOOL_SETTINGS')
         box.operator("tpose.qc", icon='CHECKMARK')
+        box.operator("tpose.debleed_torso", icon='OUTLINER_OB_META')
         box.operator("tpose.fix_smears", icon='SCULPTMODE_HLT')
         box.operator_menu_enum("tpose.assign_selection", "target",
                                text="选中顶点归给…", icon='GROUP_VERTEX')
         box.operator("tpose.smooth_weights", icon='MOD_SMOOTH')
+        layout.prop(sc, "tp_ground")
         layout.prop(sc, "tp_auto_bake")
         layout.operator("tpose.bake_rest", icon='ARMATURE_DATA')
 
 
 CLASSES = (TposePreferences, TPOSE_OT_run_mia, TPOSE_OT_run_geo,
            TPOSE_OT_geo_build, TPOSE_OT_geo_skin, TPOSE_OT_geo_pose,
-           TPOSE_OT_bake_rest, TPOSE_OT_qc, TPOSE_OT_assign,
-           TPOSE_OT_fix_smears, TPOSE_OT_smooth, TPOSE_PT_main)
+           TPOSE_OT_bake_rest, TPOSE_OT_qc, TPOSE_OT_debleed_torso,
+           TPOSE_OT_assign, TPOSE_OT_fix_smears, TPOSE_OT_smooth,
+           TPOSE_PT_main)
 
 
 def register():
@@ -406,6 +449,13 @@ def register():
         name="肩部柔化", default=True,
         description="蒙皮后柔化手臂/锁骨权重过渡带 + 锁骨分担 25% 抬臂旋转，"
                     "消除肩头折痕/塌陷")
+    sc.tp_orient = BoolProperty(
+        name="自动转正", default=True,
+        description="按预测关节把躺倒/歪斜/背对的模型旋到标准朝向"
+                    "（上=+Z、正面=-Y、左=+X，MMD 惯例）；已站正则不动")
+    sc.tp_ground = BoolProperty(
+        name="烘焙后落地", default=True,
+        description="烘焙 rest pose 后整体下移，让脚底贴 z=0")
     sc.tp_auto_bake = BoolProperty(
         name="完成后自动烘焙 rest pose", default=False,
         description="不勾选则停在 live 预览，检查/修正后手动烘焙（推荐）")
@@ -416,7 +466,7 @@ def unregister():
     for p in ("tp_pose_prior", "tp_no_fingers", "tp_input_normal",
               "tp_skin_method", "tp_voxel_res", "tp_protect_cloth",
               "tp_arm_deg", "tp_straighten_legs", "tp_shoulder_relax",
-              "tp_auto_bake"):
+              "tp_orient", "tp_ground", "tp_auto_bake"):
         delattr(sc, p)
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
