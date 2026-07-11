@@ -73,7 +73,8 @@ class TPOSE_OT_run_mia(Operator):
         opts = {"pose_prior": sc.tp_pose_prior,
                 "no_fingers": sc.tp_no_fingers,
                 "input_normal": sc.tp_input_normal,
-                "orient": sc.tp_orient}
+                "orient": sc.tp_orient,
+                "shoulder_relax": sc.tp_shoulder_relax}
         try:
             engine_mia.run_mia(context, objs, prefs, opts, _log)
         except Exception as e:
@@ -384,7 +385,6 @@ class TPOSE_PT_main(Panel):
             box.prop(sc, "tp_protect_cloth")
         box.prop(sc, "tp_arm_deg")
         box.prop(sc, "tp_straighten_legs")
-        box.prop(sc, "tp_shoulder_relax")
         box.operator("tpose.run_geo", icon='PLAY')
         col = box.column(align=True)
         col.operator("tpose.geo_build")
@@ -403,6 +403,7 @@ class TPOSE_PT_main(Panel):
         box.operator_menu_enum("tpose.assign_selection", "target",
                                text="选中顶点归给…", icon='GROUP_VERTEX')
         box.operator("tpose.smooth_weights", icon='MOD_SMOOTH')
+        layout.prop(sc, "tp_shoulder_relax")
         layout.prop(sc, "tp_ground")
         layout.prop(sc, "tp_auto_bake")
         layout.operator("tpose.bake_rest", icon='ARMATURE_DATA')

@@ -205,10 +205,12 @@ def _write_vertex_groups(o, rig, names, W, np):
     for m in o.modifiers:
         if m.type == 'ARMATURE':
             m.object = rig
+            m.use_deform_preserve_volume = True   # 双四元数：抗大角度肩部塌陷
             break
     else:
         md = o.modifiers.new("Armature", "ARMATURE")
         md.object = rig
+        md.use_deform_preserve_volume = True
     o.parent = rig
 
 
@@ -328,6 +330,18 @@ def run_mia(context, objs, prefs, opts, log=None):
             % (total_miss, total_verts))
     log("权重移植完成 (%d 网格, 兜底顶点 %d/%d)"
         % (len(meshes), total_miss, total_verts))
+
+    if opts.get("shoulder_relax", True):
+        # 肩部柔化（与几何引擎同一经验）：摆 T 前把肩臂过渡带摊宽，
+        # 大角度旋转的剪切不集中成折痕
+        from .bones import bones_by_role
+        from .fixes import smooth_groups
+        roles = bones_by_role(rig)
+        groups = [roles[r] for r in
+                  ('L_arm', 'R_arm', 'L_clavicle', 'R_clavicle') if r in roles]
+        ns = smooth_groups(meshes, groups, context, factor=0.4, repeat=3,
+                           expand=0.05)
+        log("肩部权重柔化: %d (网格,组)" % ns)
 
     if meta.get("pose_valid"):
         _apply_rest_pose_matrices(rig, names, pose_b, ignore, context, np)

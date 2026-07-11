@@ -42,10 +42,12 @@ def apply_weights(o, rig, bnames, b0, b1, w0, w1):
     for m in o.modifiers:
         if m.type == 'ARMATURE':
             m.object = rig
+            m.use_deform_preserve_volume = True   # 双四元数：抗大角度肩部塌陷
             break
     else:
         md = o.modifiers.new("Armature", "ARMATURE")
         md.object = rig
+        md.use_deform_preserve_volume = True
     o.parent = rig
 
 
