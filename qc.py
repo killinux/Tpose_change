@@ -139,6 +139,60 @@ def check_stretch(meshes, context, np, ratio=STRETCH_RATIO):
     return (n_bad / n_all) if n_all else 0.0
 
 
+def check_strain_vs_source(meshes, context, np):
+    """对源网格（"X.tp"→"X"）的边应变：求值后边长 vs 源边长。
+
+    烘焙后 rest 已经变成 T-pose，posed/rest 比对（check_stretch）恒为 0
+    ——只有源边长是不变基准，烘焙前后通用。忽略 <1mm 退化边（未焊接
+    重合点假报）。返回 (均值, 最大, >50% 边数, 总边数) 或 None（无源）。"""
+    context.view_layer.update()
+    dg = context.evaluated_depsgraph_get()
+    s_sum = 0.0
+    s_cnt = 0
+    s_max = 0.0
+    n_bad = 0
+    n_all = 0
+    for o in meshes:
+        src = (bpy.data.objects.get(o.name[:-3])
+               if o.name.endswith(".tp") else None)
+        n = len(o.data.vertices)
+        if (src is None or src.type != 'MESH'
+                or len(src.data.vertices) != n or not len(o.data.edges)):
+            continue
+        co0 = np.empty(n * 3, np.float32)
+        src.data.vertices.foreach_get("co", co0)
+        mw0 = np.asarray(src.matrix_world, dtype=np.float64)
+        p0 = co0.reshape(-1, 3) @ mw0[:3, :3].T + mw0[:3, 3]
+        eo = o.evaluated_get(dg)
+        pm = eo.to_mesh()
+        if len(pm.vertices) != n:
+            eo.to_mesh_clear()
+            continue
+        co1 = np.empty(n * 3, np.float32)
+        pm.vertices.foreach_get("co", co1)
+        eo.to_mesh_clear()
+        mw1 = np.asarray(o.matrix_world, dtype=np.float64)
+        p1 = co1.reshape(-1, 3) @ mw1[:3, :3].T + mw1[:3, 3]
+        ne = len(o.data.edges)
+        ev = np.empty(ne * 2, np.int32)
+        o.data.edges.foreach_get("vertices", ev)
+        ev = ev.reshape(-1, 2)
+        l0 = np.linalg.norm(p0[ev[:, 0]] - p0[ev[:, 1]], axis=1) + 1e-12
+        valid = l0 > 0.001
+        if not valid.any():
+            continue
+        st = np.abs(np.linalg.norm(p1[ev[:, 0]] - p1[ev[:, 1]], axis=1) - l0) / l0
+        sv = st[valid]
+        s_sum += float(sv.sum())
+        s_cnt += int(valid.sum())
+        s_max = max(s_max, float(sv.max()))
+        n_bad += int((sv > 0.5).sum())
+        n_all += int(valid.sum())
+    if not s_cnt:
+        return None
+    return s_sum / s_cnt, s_max, n_bad, n_all
+
+
 def qc_report(rig, meshes, context=None):
     """综合质检。返回 (ok: bool, lines: [str])。"""
     import numpy as np
@@ -168,6 +222,14 @@ def qc_report(rig, meshes, context=None):
     bad = stretch > STRETCH_TOL
     ok = ok and not bad
     lines.append("拉伸破面边占比: %.2f%%%s" % (stretch * 100.0, " ⚠" if bad else ""))
+
+    ss = check_strain_vs_source(meshes, ctx, np)
+    if ss is not None:
+        s_mean, s_max, n_bad, n_all = ss
+        bad = s_mean > 0.05 or (n_all and n_bad / n_all > 0.01)
+        ok = ok and not bad
+        lines.append("对源边应变: 均值 %.2f%% 最大 %.2f, >50%%边 %d%s"
+                     % (s_mean * 100.0, s_max, n_bad, " ⚠" if bad else ""))
 
     lines.append("质检结论: %s" % ("通过" if ok else "不达标 → 建议换姿势帧或用人工辅助工具修正"))
     return ok, lines

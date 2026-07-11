@@ -281,6 +281,151 @@ def fix_smears(rig, meshes, context, np, ratio=2.5, log=None):
     return grand
 
 
+def fix_islands(rig, meshes, context, np, log=None):
+    """撕裂坏边岛统一修复（live 摆姿势后、烘焙前）——第 3/4 样本定型规则：
+    ① 小件坏边岛（<0.13m）→ 整岛刚体化钉主导单骨（护甲片/扣环/指甲盖，
+       部件相对位置自动保持）；
+    ② 高核心坏边岛（发丝/布条沾臂权重）→ 剥臂归核，两道护栏：核心主导骨
+       是头/颈 且 沾臂顶点 <300（合并网格的全身大岛曾整岛触发剥光双臂）；
+    ③ 其余坏边岛 → 撕裂边邻域权重 Laplacian 平滑（3 圈膨胀×6 迭代），
+       平滑后臂权重 <10% 的顶点再去臂（防平滑把臂权重蹭回被剥顶点）。
+    坏边 = 比值 >2.5 且绝对伸长 >1cm（未焊接重合点的退化边会假报）。
+    返回 (rigid, strip, smooth) 顶点数。"""
+    from collections import deque, defaultdict
+    from .refine import _read_weight_matrix, _write_col_diff
+    log = log or (lambda m: None)
+    if context.object and context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    bone_names = {b.name for b in rig.data.bones}
+    limb = limb_bone_names(rig)
+    roles = bones_by_role(rig)
+    head_neck = {roles.get('head'), roles.get('neck')} - {None}
+    dg = context.evaluated_depsgraph_get()
+    tot = [0, 0, 0]
+    for o in meshes:
+        me = o.data
+        n = len(me.vertices)
+        ne = len(me.edges)
+        if not n or not ne:
+            continue
+        W, vgs = _read_weight_matrix(o, np)
+        cols = [i for i, g in enumerate(vgs) if g.name in bone_names]
+        if not cols:
+            continue
+        B = W[:, cols].copy()
+        s = B.sum(1, keepdims=True)
+        s[s < 1e-9] = 1.0
+        B /= s
+        B0 = B.copy()
+        arm_k = [k for k, ci in enumerate(cols) if vgs[ci].name in limb]
+        core_k = [k for k in range(len(cols)) if k not in set(arm_k)]
+        if not arm_k or not core_k:
+            continue
+        wA = B[:, arm_k].sum(1)
+        co0 = np.empty(n * 3, np.float32)
+        me.vertices.foreach_get("co", co0)
+        co0 = co0.reshape(-1, 3)
+        eo = o.evaluated_get(dg)
+        pm = eo.to_mesh()
+        if len(pm.vertices) != n:
+            eo.to_mesh_clear()
+            continue
+        co1 = np.empty(n * 3, np.float32)
+        pm.vertices.foreach_get("co", co1)
+        eo.to_mesh_clear()
+        co1 = co1.reshape(-1, 3)
+        ed = np.empty(ne * 2, np.int32)
+        me.edges.foreach_get("vertices", ed)
+        ed = ed.reshape(-1, 2)
+        l0 = np.linalg.norm(co0[ed[:, 0]] - co0[ed[:, 1]], axis=1)
+        l1 = np.linalg.norm(co1[ed[:, 0]] - co1[ed[:, 1]], axis=1)
+        bad = (l1 / (l0 + 1e-9) > 2.5) & ((l1 - l0) > 0.01)
+        if not bad.any():
+            continue
+        adj = defaultdict(list)
+        for ea, eb in ed:
+            adj[int(ea)].append(int(eb))
+            adj[int(eb)].append(int(ea))
+        comp = np.full(n, -1, np.int32)
+        nc = 0
+        for i0 in range(n):
+            if comp[i0] >= 0:
+                continue
+            comp[i0] = nc
+            dq = deque([i0])
+            while dq:
+                i = dq.popleft()
+                for j in adj[i]:
+                    if comp[j] < 0:
+                        comp[j] = nc
+                        dq.append(j)
+            nc += 1
+        bad_pc = np.zeros(nc, np.int32)
+        np.add.at(bad_pc, comp[ed[bad][:, 0]], 1)
+        smooth_isl = set()
+        for c in np.where(bad_pc >= 3)[0]:
+            m = comp == c
+            idx = np.where(m)[0]
+            ext = float((co0[m].max(0) - co0[m].min(0)).max())
+            af = float(wA[m].mean())
+            if ext < 0.13:
+                dom = int(np.argmax(B[idx].sum(0)))
+                B[idx] = 0.0
+                B[idx, dom] = 1.0
+                tot[0] += len(idx)
+            elif (af < 0.5 and float(wA[m].max()) > 0.3
+                  and int((wA[m] > 0.3).sum()) < 300):
+                core_sum = B[np.ix_(idx, core_k)].sum(0)
+                dom_core = core_k[int(np.argmax(core_sum))]
+                if vgs[cols[dom_core]].name not in head_neck:
+                    smooth_isl.add(int(c))
+                    continue
+                for i in idx:
+                    B[i, arm_k] = 0.0
+                    ssum = float(B[i].sum())
+                    if ssum < 1e-6:
+                        B[i, dom_core] = 1.0
+                    else:
+                        B[i] /= ssum
+                tot[1] += len(idx)
+                smooth_isl.add(int(c))
+            else:
+                smooth_isl.add(int(c))
+        if smooth_isl:
+            region = np.zeros(n, bool)
+            for k in np.where(bad)[0]:
+                ea, eb = int(ed[k, 0]), int(ed[k, 1])
+                if int(comp[ea]) in smooth_isl:
+                    region[ea] = True
+                    region[eb] = True
+            for _ in range(3):
+                nxt = region.copy()
+                for i in np.where(region)[0]:
+                    for j in adj[int(i)]:
+                        nxt[j] = True
+                region = nxt
+            ridx = np.where(region)[0]
+            tot[2] += len(ridx)
+            for _ in range(6):
+                Bn = B.copy()
+                for i in ridx:
+                    nb = adj[int(i)]
+                    if nb:
+                        Bn[i] = 0.5 * B[i] + 0.5 * B[nb].mean(0)
+                B = Bn
+            wA2 = B[:, arm_k].sum(1)
+            for i in ridx:
+                if 0 < wA2[i] < 0.10:
+                    B[i, arm_k] = 0.0
+            s2 = B[ridx].sum(1, keepdims=True)
+            s2[s2 < 1e-9] = 1.0
+            B[ridx] /= s2
+        nw = _write_col_diff(o, vgs, cols, B, B0, np)
+        log("  %s: rigid %d, strip %d, smooth %d（坏边岛 %d，重写 %d 顶点）"
+            % (o.name, tot[0], tot[1], tot[2], int((bad_pc >= 3).sum()), nw))
+    return tuple(tot)
+
+
 def smooth_groups(meshes, group_names, context, factor=0.5, repeat=4, expand=0.1):
     """对指定顶点组做定向平滑（肩部柔化用）。
 

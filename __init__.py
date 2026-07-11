@@ -12,7 +12,7 @@
 bl_info = {
     "name": "Tpose Change",
     "author": "ble_work",
-    "version": (0, 2, 0),
+    "version": (0, 2, 1),
     "blender": (3, 6, 0),
     "location": "3D 视图 > N 面板 > Tpose",
     "description": "无骨骼任意姿势人形网格转 T-pose（AI 引擎 + 几何兜底）",

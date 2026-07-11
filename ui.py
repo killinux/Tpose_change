@@ -112,10 +112,14 @@ class TPOSE_OT_run_full(Operator):
             meshes = work_meshes()
             n = fixes.debleed_torso(rig, meshes, context, np, 1.0, _log)
             _log("躯干净化: %d 顶点" % n)
+            if sc.tp_fix_islands:
+                fixes.fix_islands(rig, meshes, context, np, _log)
             refine.regularize_weights(rig, meshes, np, log=_log)
             normalize_pose(rig, context)
             _log("姿态归一完成（臂±X/腿-Z/颈头+Z，脚不动）")
             res = bpy.ops.tpose.bake_finish()
+            if 'FINISHED' in res and sc.tp_auto_rebind:
+                res = bpy.ops.tpose.rebind_weights()
         except Exception as e:
             _log("FAILED: %s" % e)
             self.report({'ERROR'}, str(e))
@@ -408,6 +412,27 @@ class TPOSE_OT_fix_smears(Operator):
         return {'FINISHED'}
 
 
+class TPOSE_OT_fix_islands(Operator):
+    bl_idname = "tpose.fix_islands"
+    bl_label = "撕裂岛修复"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = ("摆姿势后出现坏边的岛统一修复：小件整岛刚体化钉主导骨、"
+                      "沾臂发丝/布条剥臂归核（头/颈主导+<300 顶点双护栏）、"
+                      "大岛撕裂边邻域权重平滑。可迭代重跑到收敛")
+
+    def execute(self, context):
+        import numpy as np
+        rig = get_rig()
+        meshes = work_meshes()
+        if not (rig and meshes):
+            self.report({'ERROR'}, "没有已绑定的工作网格")
+            return {'CANCELLED'}
+        _log_step("撕裂岛修复")
+        r, s, m = fixes.fix_islands(rig, meshes, context, np, _log)
+        self.report({'INFO'}, "刚体化 %d, 剥臂 %d, 平滑 %d 顶点" % (r, s, m))
+        return {'FINISHED'}
+
+
 class TPOSE_OT_smooth(Operator):
     bl_idname = "tpose.smooth_weights"
     bl_label = "平滑权重"
@@ -522,6 +547,10 @@ class TPOSE_OT_rebind(Operator):
                       "天生干净（实测躯干零臂渗漏），自动接全局正则化。"
                       "要做动画/导出 MMD 时用")
 
+    lam: FloatProperty(name="正则化 λ", default=8.0, min=0.5, max=50.0,
+                       description="越大越平滑；应变随 λ 单调降但有过平滑陷阱"
+                                   "（权重趋于均匀=准刚体），8 是双样本验证默认")
+
     def execute(self, context):
         import numpy as np
         sc = context.scene
@@ -539,7 +568,8 @@ class TPOSE_OT_rebind(Operator):
                 "no_fingers": sc.tp_no_fingers,
                 "input_normal": sc.tp_input_normal}
         try:
-            refine.rebind_weights(context, rig, meshes, prefs, opts, np, _log)
+            refine.rebind_weights(context, rig, meshes, prefs, opts, np,
+                                  self.lam, _log)
         except Exception as e:
             _log("FAILED: %s" % e)
             self.report({'ERROR'}, str(e))
@@ -598,6 +628,7 @@ class TPOSE_PT_main(Panel):
         box.operator("tpose.qc", icon='CHECKMARK')
         box.operator("tpose.debleed_torso", icon='OUTLINER_OB_META')
         box.operator("tpose.fix_smears", icon='SCULPTMODE_HLT')
+        box.operator("tpose.fix_islands", icon='STICKY_UVS_DISABLE')
         box.operator_menu_enum("tpose.assign_selection", "target",
                                text="选中顶点归给…", icon='GROUP_VERTEX')
         box.operator("tpose.smooth_weights", icon='MOD_SMOOTH')
@@ -615,6 +646,9 @@ class TPOSE_PT_main(Panel):
         row.prop(sc, "tp_upright")
         row.prop(sc, "tp_relax")
         box.operator("tpose.bake_finish", icon='ARMATURE_DATA')
+        row = box.row(align=True)
+        row.prop(sc, "tp_auto_rebind")
+        row.prop(sc, "tp_fix_islands")
         box.prop(sc, "tp_limit4")
         box.operator("tpose.rebind_weights", icon='MOD_VERTEX_WEIGHT')
 
@@ -623,7 +657,8 @@ CLASSES = (TposePreferences, TPOSE_OT_merge, TPOSE_OT_run_full,
            TPOSE_OT_run_mia, TPOSE_OT_run_geo,
            TPOSE_OT_geo_build, TPOSE_OT_geo_skin, TPOSE_OT_geo_pose,
            TPOSE_OT_bake_rest, TPOSE_OT_qc, TPOSE_OT_debleed_torso,
-           TPOSE_OT_assign, TPOSE_OT_fix_smears, TPOSE_OT_smooth,
+           TPOSE_OT_assign, TPOSE_OT_fix_smears, TPOSE_OT_fix_islands,
+           TPOSE_OT_smooth,
            TPOSE_OT_solve_weights, TPOSE_OT_normalize, TPOSE_OT_bake_finish,
            TPOSE_OT_rebind, TPOSE_PT_main)
 
@@ -691,6 +726,13 @@ def register():
         name="限 4 影响 (MMD)", default=False,
         description="二遍重绑后每顶点只留 top-4 骨骼影响并重归一——"
                     "MMD/游戏格式(BDEF4)导出必需")
+    sc.tp_auto_rebind = BoolProperty(
+        name="自动二遍重绑", default=False,
+        description="一键原理版烘焙后自动跑二遍重绑（动画级权重一步到位）")
+    sc.tp_fix_islands = BoolProperty(
+        name="撕裂岛自动修复", default=False,
+        description="一键原理版在净化后自动跑撕裂岛修复"
+                    "（多部件/碎件模型建议开；合并路线一般用不上）")
 
 
 def unregister():
@@ -699,7 +741,8 @@ def unregister():
               "tp_skin_method", "tp_voxel_res", "tp_protect_cloth",
               "tp_arm_deg", "tp_straighten_legs", "tp_shoulder_relax",
               "tp_orient", "tp_ground", "tp_auto_bake", "tp_merge_first",
-              "tp_cs_delta", "tp_upright", "tp_relax", "tp_limit4"):
+              "tp_cs_delta", "tp_upright", "tp_relax", "tp_limit4",
+              "tp_auto_rebind", "tp_fix_islands"):
         delattr(sc, p)
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

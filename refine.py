@@ -141,13 +141,16 @@ def upright(rig, meshes, context, np, min_deg=1.0, log=None):
     return math.degrees(theta)
 
 
-def elastic_relax(meshes, context, np, log=None, sweeps=30,
+def elastic_relax(meshes, context, np, log=None, sweeps=30, rounds=3,
                   strain_lo=0.06, strain_hi=0.26, step_cap=0.003, total_cap=0.04):
     """弹性松弛：约束投影恢复原始边长，只动畸变区，权重不碰。
 
     源网格按 "X.tp"→"X" 命名找（duplicate_to_work 的复制保持顶点序，
     边长又旋转不变，原件即静置基准）。护栏：忽略 L0<1mm 退化边
-    （未焊接重合点会假报 11475% 应变）、步长/总位移限幅。"""
+    （未焊接重合点会假报 11475% 应变）、步长/总位移限幅。
+    多轮：每轮重算畸变区并重新锚定总位移限幅（实测第 2/3 轮把均值
+    1.47%→1.30%、坏边 125→46，位移逐轮衰减是收敛不是漂移）；
+    均值相对改善 <3% 或整轮位移 <2mm 提前停。"""
     log = log or _log
     for o in meshes:
         src = (bpy.data.objects.get(o.name[:-3])
@@ -168,7 +171,7 @@ def elastic_relax(meshes, context, np, log=None, sweeps=30,
         me1.vertices.foreach_get("co", co1)
         mw1 = np.array(o.matrix_world, dtype=np.float64)
         p = (co1.reshape(-1, 3) @ mw1[:3, :3].T + mw1[:3, 3]).astype(np.float64)
-        p_start = p.copy()
+        p_orig = p.copy()
         ed = np.empty(ne * 2, np.int32)
         me1.edges.foreach_get("vertices", ed)
         ed = ed.reshape(-1, 2)
@@ -176,56 +179,67 @@ def elastic_relax(meshes, context, np, log=None, sweeps=30,
         b = ed[:, 1].astype(np.int64)
         l0 = np.linalg.norm(p0[a] - p0[b], axis=1) + 1e-12
         valid = l0 > 0.001
+        deg = np.bincount(np.concatenate([a, b]), minlength=n).astype(np.float64)
+        deg[deg < 1] = 1
 
         def strain(pc):
             st = np.abs(np.linalg.norm(pc[a] - pc[b], axis=1) - l0) / l0
             st[~valid] = 0.0
             return st
 
-        st = strain(p)
-        sv = st[valid]
-        log("  %s 弛前: 应变均值 %.4f 最大 %.2f >50%%边 %d"
-            % (o.name, float(sv.mean()), float(sv.max()), int((sv > 0.5).sum())))
-        dv = np.zeros(n)
-        np.maximum.at(dv, a, st)
-        np.maximum.at(dv, b, st)
-        t = np.clip((dv - strain_lo) / (strain_hi - strain_lo), 0.0, 1.0)
-        mob = t * t * (3 - 2 * t)
-        mob2 = mob.copy()                       # 1 环膨胀：畸变区边缘也可动
-        np.maximum.at(mob2, a, 0.6 * mob[b])
-        np.maximum.at(mob2, b, 0.6 * mob[a])
-        mob = mob2
-        if not (mob > 0.01).any():
-            log("  %s: 无畸变区，跳过" % o.name)
-            continue
-        deg = np.bincount(np.concatenate([a, b]), minlength=n).astype(np.float64)
-        deg[deg < 1] = 1
-        for _ in range(sweeps):
-            e = p[b] - p[a]
-            length = np.linalg.norm(e, axis=1) + 1e-12
-            diff = length - l0
-            diff[~valid] = 0.0
-            c = (0.5 * diff)[:, None] * (e / length[:, None])
-            acc = np.zeros_like(p)
-            np.add.at(acc, a, c)
-            np.add.at(acc, b, -c)
-            step = 0.8 * (acc / deg[:, None]) * mob[:, None]
-            sn = np.linalg.norm(step, axis=1)
-            big = sn > step_cap
-            if big.any():
-                step[big] *= (step_cap / sn[big])[:, None]
-            p += step
-            d = p - p_start
-            dn = np.linalg.norm(d, axis=1)
-            over = dn > total_cap
-            if over.any():
-                p[over] = p_start[over] + d[over] * (total_cap / dn[over])[:, None]
-        st = strain(p)
-        sv = st[valid]
-        log("  %s 弛后: 应变均值 %.4f 最大 %.2f >50%%边 %d, 最大位移 %.1fmm"
-            % (o.name, float(sv.mean()), float(sv.max()), int((sv > 0.5).sum()),
-               float(np.linalg.norm(p - p_start, axis=1).max()) * 1000))
-        apply_world_displacement(o, p - p_start, np)
+        for rd in range(rounds):
+            st = strain(p)
+            sv = st[valid]
+            mean0 = float(sv.mean())
+            if rd == 0:
+                log("  %s 弛前: 应变均值 %.4f 最大 %.2f >50%%边 %d"
+                    % (o.name, mean0, float(sv.max()), int((sv > 0.5).sum())))
+            dv = np.zeros(n)
+            np.maximum.at(dv, a, st)
+            np.maximum.at(dv, b, st)
+            t = np.clip((dv - strain_lo) / (strain_hi - strain_lo), 0.0, 1.0)
+            mob = t * t * (3 - 2 * t)
+            mob2 = mob.copy()                   # 1 环膨胀：畸变区边缘也可动
+            np.maximum.at(mob2, a, 0.6 * mob[b])
+            np.maximum.at(mob2, b, 0.6 * mob[a])
+            mob = mob2
+            if not (mob > 0.01).any():
+                if rd == 0:
+                    log("  %s: 无畸变区，跳过" % o.name)
+                break
+            p_start = p.copy()                  # 每轮重新锚定总位移限幅
+            for _ in range(sweeps):
+                e = p[b] - p[a]
+                length = np.linalg.norm(e, axis=1) + 1e-12
+                diff = length - l0
+                diff[~valid] = 0.0
+                c = (0.5 * diff)[:, None] * (e / length[:, None])
+                acc = np.zeros_like(p)
+                np.add.at(acc, a, c)
+                np.add.at(acc, b, -c)
+                step = 0.8 * (acc / deg[:, None]) * mob[:, None]
+                sn = np.linalg.norm(step, axis=1)
+                big = sn > step_cap
+                if big.any():
+                    step[big] *= (step_cap / sn[big])[:, None]
+                p += step
+                d = p - p_start
+                dn = np.linalg.norm(d, axis=1)
+                over = dn > total_cap
+                if over.any():
+                    p[over] = p_start[over] + d[over] * (total_cap / dn[over])[:, None]
+            st = strain(p)
+            sv = st[valid]
+            mean1 = float(sv.mean())
+            disp = float(np.linalg.norm(p - p_start, axis=1).max())
+            log("  %s 第%d轮弛后: 应变均值 %.4f 最大 %.2f >50%%边 %d, 位移 %.1fmm"
+                % (o.name, rd + 1, mean1, float(sv.max()),
+                   int((sv > 0.5).sum()), disp * 1000))
+            if disp < 0.002 or (mean0 - mean1) < 0.03 * max(mean0, 1e-9):
+                break
+        d_total = p - p_orig
+        if float(np.abs(d_total).max()) > 1e-9:
+            apply_world_displacement(o, d_total, np)
 
 
 def reground(rig, meshes, context, np, log=None):
@@ -359,7 +373,7 @@ def limit_influences(rig, meshes, np, k=4, log=None):
     return total
 
 
-def rebind_weights(context, rig, meshes, prefs, opts, np, log=None):
+def rebind_weights(context, rig, meshes, prefs, opts, np, lam=8.0, log=None):
     """二遍重绑：把烘焙好的 T-pose 成品再喂 MIA 一次，只取权重原地替换。
 
     骨架/网格/姿势全不动——第二遍的关节预测被丢弃（一遍骨架+二遍权重
@@ -412,5 +426,5 @@ def rebind_weights(context, rig, meshes, prefs, opts, np, log=None):
     for o, W in matched:
         _write_vertex_groups(o, rig, names, W, np)
     log("二遍权重已替换 (%d 网格, 兜底 %d/%d)" % (len(meshes), t_miss, t_verts))
-    regularize_weights(rig, meshes, np, log=log)
+    regularize_weights(rig, meshes, np, lam=lam, log=log)
     shutil.rmtree(job, ignore_errors=True)
