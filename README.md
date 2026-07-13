@@ -1,5 +1,7 @@
 # Tpose_change
 
+# 这个项目废弃，----> 有姿势+自动生成骨骼+无原始权重---->问题太多---> 换方案：https://github.com/killinux/ripper_tpose 
+
 无骨骼、任意姿势的人形网格（游戏提取件 / XPS / 扫描）一键转 **T-pose** 的
 Blender 插件（Blender 3.6+）。附标准骨架（Mixamo 命名）与蒙皮权重，
 可直接接 Convert_to_MMD5 / XPS 导出。
